@@ -724,17 +724,20 @@ publication, the repository owner should check the linked GitHub package's
 visibility and set it to **public** if anonymous pulls are intended. GitHub
 packages can initially be private even for public repositories.
 
-Once that release has been published, use it without building locally:
+The public Linux amd64 image is available without building locally:
 
 ```sh
-docker pull ghcr.io/truekonrads/kamotrace:v0.1.0
-docker tag ghcr.io/truekonrads/kamotrace:v0.1.0 kamotrace
+docker pull ghcr.io/truekonrads/kamotrace:latest
+docker tag ghcr.io/truekonrads/kamotrace:latest kamotrace
 ```
 
-Replace `v0.1.0` with an actual published release tag. The local `kamotrace`
-alias lets all commands below work unchanged; skip their `docker build` step.
-Prefer an exact release tag or digest over `latest` for a repeatable tool
-environment. Updating the image does not replace your case/tools volumes.
+For the qualified commit build, substitute `sha-a714646988a9` for `latest`.
+Both tags were anonymously pull-tested at digest
+`sha256:7d0f4ef3eceb60438bc528afff1cd5864d1846d67dfd323746bbee4fd521d084`.
+The local `kamotrace` alias lets all commands below work unchanged; skip their
+`docker build` step. Prefer an exact published tag or digest over `latest` for a
+repeatable tool environment. Updating the image does not replace your case/tools
+volumes.
 
 ### Build and first case
 

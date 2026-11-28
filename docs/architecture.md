@@ -113,7 +113,7 @@ The supporting components answer different questions:
   readable without rewriting it. Namespaced canonical snapshot hashes own reviews;
   changed content does not silently inherit annotations. CloudTrail links remain
   separate, version-1 context, with bounded bidirectional detail navigation.
-  See [collection and linkage](../README.md#optional-guardduty-alerts).
+  See [collection and linkage](user-guide.md#guardduty-context).
 - **IP enrichment:** offline lookup context with per-source provenance and
   explicit priority, not proof of a person's location or resource ownership.
   Provider-specific JSONL values belong in `attributes`; see the

@@ -849,5 +849,5 @@ Read the [CloudTrail guide](user-guide.md#cloudtrail-workflow) for detailed
 search, filter and timeline controls.
 
 For AI-assisted investigation, return to the
-[README quick start](../README.md#2-connect-your-ai-assistant) or read the
+[README quick start](../README.md#connect-an-ai-assistant-optional) or read the
 [MCP setup guide](user-guide.md#agent-access-mcp).

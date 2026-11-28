@@ -2,225 +2,198 @@
 
 # <img src="docs/kamotrace-icon.png" alt="" width="40" height="40"> KamoTrace
 
-**Immutable acquisitions, explicit preparation and AI-assisted investigation.**
+**Investigate AWS cloud breaches with your team and AI assistants.**
 
-KamoTrace collects CloudTrail and SSM activity, adds threat detections and IP
-context, and serves a local investigation workspace. Use the browser yourself
-or connect an AI assistant through MCP to investigate and record evidence-linked
-findings. Original CloudTrail records stay read-only; findings and tags live
-separately.
+KamoTrace brings AWS activity and Linux host evidence into one local case.
+Search CloudTrail, Systems Manager (SSM) and Elastic Kubernetes Service (EKS)
+activity alongside Linux evidence from the Unix-like Artifacts Collector (UAC).
+Use the browser yourself or connect an AI assistant to search the same evidence
+and record findings together.
 
-## Explicit acquisition-unit preparation
+The network map helps you understand the AWS environment: which systems exist,
+how they connect and which identities they use. Follow activity from that context
+back to original records, tag events and save evidence-linked **Findings**.
+The map shows collected configuration, not a reconstruction of the breach.
 
-The new `--case` mode keeps raw acquisitions immutable and prepares only explicitly selected units. It uses one JSON manifest and stored sparse numeric row IDs; opening the viewer does not build missing preparation.
-
-```powershell
-kamotrace import --case C:\case\case.json --unit aws-acquisition-1 --source C:\exports\cloudtrail.json
-kamotrace prepare --case C:\case\case.json --unit aws-acquisition-1
-kamotrace serve --case C:\case\case.json
-```
-
-Use a new case path; no old IDs, annotations or sidecars are migrated or overwritten. The [fresh-case preparation reference](docs/preparation.md#fresh-acquisition-unit-cases) covers generic JSONL, completed TraceQuarry/UAC and EKS exports, selected physical-ID ranges, retry/publication rules and coverage-bound sidecars. Legacy viewer and positional auto startup fail with re-ingestion instructions; existing evidence is left untouched.
-
-For UAC parsing, [`get-tracequarry`](docs/preparation.md#set-up-tracequarry-for-uac) sets up the exact compatible revision from our fork's `kamotrace-uac` branch and builds the native journal helper separately. Import and browsing remain offline.
+KamoTrace keeps original evidence read-only and stores your findings separately.
+It runs on your computer, not as a hosted service.
 
 ## Get started
 
-Prefer containers? The [integrated Docker workflow](docs/user-guide.md#docker)
-includes KamoTrace, Suzaku and both pinned UAC fork builds, with persistent case
-volumes, read-only inputs and explicit additive loads; no host compiler or Python
-setup is needed.
+### Docker: the quickest way to begin
 
-You need Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and a local checkout of this repository. No database server, Docker or Node.js
-build is required. These examples use PowerShell; replace the paths and AWS
-profile with your own.
+Use Docker to start without installing Python or building tools. The image
+includes KamoTrace, Suzaku and compatible TraceQuarry and Iwatobi forks.
+Detectors run only when you ask; IP location databases are not included.
 
-### 1. Install and prepare AWS access
+These shell commands use Docker's Linux engine. The image has been tested on
+**Linux amd64**, not ARM64, emulation or Docker Desktop on macOS/Windows.
+See the [Docker guide](docs/user-guide.md#docker) for paths, permissions and builds.
 
-Install KamoTrace and generate one read-only collection policy for CloudTrail,
-SSM and network inventory. Neither command needs an AWS login:
+Put a CloudTrail export at `inputs/event_history.json` beneath your current
+directory, then run:
 
-```powershell
-uv tool install C:\path\to\KamoTrace
-kamotrace policy --output combined-policy.json
+```sh
+docker run --rm -p 127.0.0.1:8765:8765 -v "$PWD/inputs:/input:ro" -v kamotrace-case:/case ghcr.io/truekonrads/kamotrace:latest auto --case /case/case.json --unit cloudtrail-1 --kind cloudtrail --source /input/event_history.json
 ```
 
-Your AWS login needs collection permissions, not just console access. Replace
-the policy's bucket and KMS-key placeholders with your current and historical
-log destinations, or supply repeatable `--bucket NAME` and `--kms-key ARN`
-arguments when generating it. Use `--no-kms` only if none of the required S3
-objects use SSE-KMS. Already have the required access? Skip policy generation.
+Open **http://127.0.0.1:8765** on the computer running Docker. Docker downloads
+the image and creates the case volume if needed. `auto` imports the named
+acquisition, prepares it for searching and opens the viewer. It does not fetch
+AWS data. Press Ctrl+C to stop; rerun the same command to reopen the same input.
 
-Have an administrator review the policy and grant it to your investigation
-role/user through your normal IAM process. KamoTrace **never attaches policies
-or changes AWS permissions**. Review bucket-wide reads and wildcard
-metadata/CloudWatch access, cross-account bucket/key policies and explicit denies.
-See the [collection IAM guide](docs/preparation.md#aws-collection-iam-policy)
-for a copyable example, discovery commands and detailed scope guidance.
+**`-v kamotrace-case:/case` keeps the case persistent**: raw units, prepared views
+and annotations survive container removal. The `/input:ro` mount keeps originals
+read-only. Use the same case volume on every invocation; `--rm` removes only the
+container. Keep host and container ports equal and publish to **127.0.0.1 only**:
+the server has no authentication. Do not attach it to shared Docker networks.
 
-You or your administrator can optionally validate the reviewed file with AWS
-IAM Access Analyzer after logging in:
+For a fixed version, replace `latest` with `sha-a714646988a9`.
+See [published images](docs/user-guide.md#published-release-images) for the image digest.
 
-```powershell
+### Collect AWS logs for a period
+
+Stop the viewer with Ctrl+C before adding data. On Linux, authenticate on the
+host, mount your AWS profile/cache read-only and run collection as your UID.
+Use your own profile, region and dates, with reviewed
+[read-only collection permissions](docs/preparation.md#aws-collection-iam-policy):
+
+```sh
 aws sso login --profile investigation
-kamotrace policy --validate-file combined-policy.json --profile investigation --region us-east-1
+docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/.aws:/home/kamotrace/.aws:ro" -v kamotrace-case:/case ghcr.io/truekonrads/kamotrace:latest download --dest /case/aws-download-1 --profile investigation --regions ap-southeast-1 --start 2026-11-26 --end 2026-11-27 --services cloudtrail ssm inventory
+docker run --rm -p 127.0.0.1:8765:8765 -v kamotrace-case:/case ghcr.io/truekonrads/kamotrace:latest auto --case /case/case.json --unit aws-1 --kind cloudtrail --source /case/aws-download-1/cloudtrail.json --ssm-export /case/aws-download-1/ssm.json --inventory-export /case/aws-download-1/inventory
 ```
 
-The validating login separately needs `access-analyzer:ValidatePolicy`.
-Validation checks policy syntax and security recommendations, **not effective
-access**. Findings return a nonzero exit status; unresolved placeholders must
-be replaced first. Policy files are never overwritten. If you already have
-exports, skip AWS access setup and use the offline example below.
+`download` fetches logs and an inventory snapshot; `auto` imports and prepares
+CloudTrail, then opens the viewer with SSM output and the network map. SSM output
+stays in its JSON export. Inventory describes current configuration, not the log
+period. Both dates are inclusive and use UTC. Retention and collection gaps still
+apply; a retry resumes the same request, not a fresh snapshot.
 
-### 2. Collect, then prepare a case
+Refresh credentials on the host. Never put keys in commands, images or the case.
+Host-only credential processes need container-specific setup. See [S3 trails,
+retention and downloads](docs/preparation.md#download-from-an-existing-aws-login).
+For EKS context and existing CloudWatch logs, follow the separate
+[EKS collection workflow](docs/preparation.md#aws-only-eks-context-and-existing-logs).
 
-Log in with your usual AWS tooling using the investigation role, then choose
-a new case folder:
+### Add Linux host evidence
 
-```powershell
-aws sso login --profile investigation
-kamotrace download --dest C:\cases\example\download --profile investigation --regions all --services cloudtrail ssm
-kamotrace auto --case C:\cases\example\case.json --unit aws-acquisition-1 --kind cloudtrail --source C:\cases\example\download\cloudtrail.json --ssm-export C:\cases\example\download\ssm.json
+With the viewer stopped, parse an **extracted UAC directory**, then import the
+completed export into the same case. Keep the original archive; choose a new
+parse output and supply the actual year/timezone and accounting ABI assumptions:
+
+```sh
+docker run --rm --network none -v "$PWD/inputs:/input:ro" -v kamotrace-case:/case --entrypoint tracequarry-python ghcr.io/truekonrads/kamotrace:latest -m uac_parser.cli /input/uac-host-1 --parse-only --year 2026 --timezone UTC --utmp-layout linux-time32-le --acquisition-id host-1 --out /case/parsed-host-1
+docker run --rm -p 127.0.0.1:8765:8765 -v kamotrace-case:/case ghcr.io/truekonrads/kamotrace:latest auto --case /case/case.json --unit host-1 --kind uac --source /case/parsed-host-1 --ssm-export /case/aws-download-1/ssm.json --inventory-export /case/aws-download-1/inventory
 ```
 
-**Auto handles explicit offline preparation:** admit one named acquisition, prepare its scalar core fields, optionally build supplied offline enrichment/detection sidecars, then start the browser UI and MCP. Collection, inventory snapshots and tool installation are separate commands. Nothing is collected or downloaded by opening a case.
+The second command adds the host to the AWS case above and keeps its SSM and map
+attachments. For a host-only case, leave out those two attachment options.
+`auto --kind uac` imports and prepares the export; it never runs the parser.
+Review `run_manifest.json` and `source_index.json`: completed parsing does not
+mean complete coverage. Only the stated accounting ABI is enabled; lastlog/
+lastlog2 and other ABIs remain unsupported. See [UAC coverage and provenance](docs/preparation.md#set-up-tracequarry-for-uac).
 
-Open **http://127.0.0.1:8765** on the computer running KamoTrace. Leave the command
-running while you investigate. Interrupted? **Rerun the same command**: committed acquisitions are reused, while an unfinished unit restarts in private staging. Use a new destination for a fresh collection and a new unit key for a later acquisition.
+### Connect an AI assistant (optional)
 
-By default, collection requests the maximum available history: CloudTrail Event
-History retains 90 days of management events; SSM command and terminated session
-history generally retain 30 days. For a specific window, add
-`--start 2026-10-01 --end 2026-10-02` (both UTC dates included). With `--start`,
-`download` prefers discovered S3 trail locations with readable listings for every requested
-Region, allowing empty days and unused Regions; otherwise it uses Event History.
-Empty days are reported, not treated as proof of missing logs or complete coverage.
-Omit `--end` to collect through now
-(the first run's start time, frozen on resume). Neither source guarantees complete coverage.
+Connect your assistant through the Model Context Protocol (MCP). Keep the viewer
+running; MCP uses the same server and case, with no extra Docker port:
 
-Already have a CloudTrail JSON export? Skip AWS collection:
-
-```powershell
-kamotrace auto --case C:\cases\offline\case.json --unit aws-acquisition-1 --kind cloudtrail --source C:\exports\cloudtrail.json
-```
-
-See [auto options and recovery](docs/user-guide.md#full-auto-preparation) or
-the [manual preparation and collection reference](docs/preparation.md) for more control.
-
-#### Optional GuardDuty alerts
-
-Opt in to retained GuardDuty findings alongside the normal collection:
-
-```powershell
-kamotrace download --dest C:\cases\gd-export --profile investigation --regions all --services cloudtrail ssm guardduty
-```
-
-Or download findings separately and import them against existing evidence:
-
-```powershell
-kamotrace download --dest C:\cases\gd-export --profile investigation --regions all --services guardduty
-kamotrace guardduty --case C:\cases\example\case.json --snapshot-unit alerts-acquisition-1 --findings C:\cases\gd-export\guardduty.json
-```
-
-Existing AWS `GetFindings` JSON (`Findings` array), or a bare findings array, works
-offline too. Auto accepts `--guardduty-findings FILE --snapshot-unit KEY` with explicit CloudTrail inputs.
-The derived `<case stem>.guardduty.duckdb` sidecar is picked up by `serve` on restart
-(or pass `--guardduty PATH`). Use `--replace` to rebuild a recognised GuardDuty
-sidecar; raw snapshot units are immutable and require a new acquisition key for changed input. Original evidence is never modified.
-
-The **Detections** tab and MCP `list_detections` / `query.rules` include explicitly
-labelled **GuardDuty context (not exact)** leads. Context requires the finding's
-account to match `userIdentity.accountId`, region and exact access key, within
-`[EventFirstSeen, EventLastSeen)`. It does not establish that GuardDuty detected
-that particular CloudTrail event. Missing keys/times, zero-length intervals and
-other resource types remain unlinked, not guessed from IPs. All findings and their
-raw JSON remain in the source and sidecar; linked finding JSON is also available
-in event details and MCP `get_event`, separately from original CloudTrail JSON.
-
-Every retained finding is also an independent **GuardDuty derived finding snapshot**
-in the Events timeline, including unlinked findings. Use the Detections pane's
-**GuardDuty timeline** button or pipeline `event_type = "guardduty"`.
-`guardduty_sample` filters `sample=true`, `sample=false` or `sample=unknown`;
-unknown is not proof of a real threat. Event details show raw JSON, time basis,
-sample/link status and separately labelled, bidirectional contextual associations.
-See the [snapshot identity and timestamp contract](docs/user-guide.md#guardduty-context).
-
-Collection needs `guardduty:ListDetectors`, `guardduty:ListFindings` and
-`guardduty:GetFindings` **in addition to** the generated default collection policy
-(plus normal STS identity and, for `--regions all`, EC2 region discovery access).
-It never enables or changes a detector. Archived findings are included.
-`--start` / `--end` select **finding updatedAt**, not the activity's event time;
-omit them for all retained findings up to collection start. GuardDuty generally
-retains findings for 90 days. No enabled detector is reported separately from an
-empty findings list; denied calls fail collection, never masquerade as no findings.
-Downloads resume from checkpoints, not live sync; use a new destination to refresh.
-`--compress` does not compress `guardduty.json`. Treat exports as sensitive data.
-
-### 3. Connect your AI assistant
-
-Auto serves MCP at **http://127.0.0.1:8765/mcp** alongside the browser. Keep it
-running and register the connection with your assistant:
-
-```powershell
-# Amp
-amp mcp add kamotrace http://127.0.0.1:8765/mcp
-# Or Claude Code
+```sh
 claude mcp add --transport http kamotrace http://127.0.0.1:8765/mcp
 ```
 
-[Install the investigation skill](docs/user-guide.md#agent-skill) to give your
-assistant KamoTrace's investigation workflow and evidence-handling rules.
-[Other clients and stdio setup](docs/user-guide.md#connect-your-client) are also supported.
+Give the assistant a starting lead from your incident report. For example, using
+**synthetic details**:
 
-### 4. Start an investigation
+> Our incident report identifies the first known malicious payment API call at
+> 2026-11-26T09:15:00Z, using the key labelled `payments-production`. It says that
+> key was present on host-1. Verify this lead against the available evidence.
+> Investigate access to that host and related AWS activity before and after the
+> call. Do not assume the payment key is an AWS access key. Use EKS observations
+> if available. Build a timeline and save Findings linked to supporting events.
+> Separate confirmed facts from hypotheses and identify evidence we still need.
 
-Try one of these prompts in your connected assistant:
+This lead is not a built-in detection. KamoTrace does not collect payment-provider
+logs or search unparsed host files for keys. Review the assistant's Findings in
+the browser and check your AI provider's data policy before sharing evidence.
+See [other clients](docs/user-guide.md#connect-your-client), the
+[investigation skill](docs/user-guide.md#agent-skill) and a
+[worked investigation](docs/user-guide.md#end-to-end-example).
 
-> Investigate critical and high-severity alerts. Follow the related activity,
-> tag relevant events and save evidence-linked findings. Separate confirmed
-> observations from hypotheses.
+### Add more data later
 
-> Use the event histogram to identify elevated operation counts. Compare spikes
-> with surrounding activity, identify the operations and identities driving them,
-> and investigate whether they look suspicious. Save your findings.
+Stop the viewer, keep the same case volume and manifest, and use a new acquisition
+key such as `cloudtrail-2` or `host-2`. Run `auto` with the new source; existing
+evidence and Findings stay in the case. Keep the relevant attachment options when
+reopening. Rebuild detection and enrichment files for the expanded selection.
+Do not run concurrent viewers or writers against one case.
 
-> Investigate SSM sessions for suspicious access. Correlate sessions with
-> CloudTrail activity and inspect available command output. Record supporting
-> evidence and flag missing logs rather than assuming no activity occurred.
+For separate `import` → `prepare` → `serve` steps and recovery, see the
+[Docker workflow](docs/user-guide.md#docker) and
+[preparation reference](docs/preparation.md#fresh-acquisition-unit-cases).
 
-Review the assistant's **Findings** and event tags in the browser. Detections
-are leads, not proof; session transcripts must already have been logged and are
-not displayed in the command viewer. See [SSM logging and collection](docs/preparation.md#download-from-an-existing-aws-login).
+### Install without Docker
+
+With Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and a checkout:
+
+```sh
+uv tool install /path/to/KamoTrace
+kamotrace auto --case /path/to/new-case/case.json --unit cloudtrail-1 --kind cloudtrail --source /path/to/event_history.json
+```
+
+Or prefix commands with `uv run` from the checkout. The Python package does not
+include detectors or parsers; see [native tool setup](docs/preparation.md#set-up-tracequarry-for-uac)
+for installers, prerequisites and platform limitations.
+
+## Follow the evidence
+
+- **Understand the environment.** Use the [network map and IAM inventory](docs/user-guide.md#aws-inventory-and-map)
+  to inspect systems, connections, roles and policies. These are configuration
+  snapshots, not proof of incident-time access. Opening a reference card makes
+  no AWS, DNS or network lookup. For EKS, inspect collected cluster context and
+  search historical pod observations in attached logs, not live Kubernetes state.
+- **Build the timeline.** [Search and filter events](docs/user-guide.md#cloudtrail-workflow),
+  compare counts and mark key activity. Counts cover the whole filtered selection,
+  not just loaded rows. Browser searches show elapsed time and can be cancelled.
+  Add [other JSONL or manual events](docs/user-guide.md#other-events-and-manual-events)
+  to record activity outside AWS.
+- **Inspect hosts and commands.** [UAC computer cards](docs/user-guide.md#acquired-computer-cards)
+  show historical host facts and their source observations. The [SSM command browser](docs/user-guide.md#ssm-command-browser-desktop)
+  keeps systems and plugins distinct. Commands link to CloudTrail by exact
+  account, region and command ID. Missing output is not empty output; session
+  transcripts are not shown in the command viewer.
+- **Test detection leads.** Apply [Suzaku](docs/user-guide.md#suzaku-detections)
+  to CloudTrail or attach [native Iwatobi alerts](docs/user-guide.md#native-iwatobi-attachments)
+  to exact UAC observations. [GuardDuty snapshots](docs/user-guide.md#guardduty-context)
+  appear independently in the timeline; any CloudTrail links are labelled
+  contextual, not exact detections. [IP enrichment](docs/user-guide.md#ip-enrichment)
+  uses supplied offline data. Installing a tool does not run it or apply its hits.
+- **Keep a shared record.** Save [Findings and Event tags](docs/user-guide.md#findings-and-event-tags)
+  from the browser or an assistant. REST and MCP share the same query and write
+  paths. Original records and hashes stay read-only; preparation creates searchable
+  views, not replacement evidence. Unprepared or uncollected data has not been searched.
 
 ![Synthetic MCP-assisted investigation with tagged events and AI-written findings](docs/kamotrace-investigation.png)
 
-[Follow the worked investigation](docs/user-guide.md#end-to-end-example), or
-[investigate manually](docs/user-guide.md#cloudtrail-workflow) using search,
-filters, value counts and the timeline.
-
 ## Keep evidence safe
 
-- **Keep access local.** The server has no authentication. Do not expose it to
-  your network. For containers, follow the [Docker guide](docs/user-guide.md#docker).
-  For an Amp portal preview, the server also accepts the exact host and origin
-  in `PUBLIC_URL` (supplied automatically to services started with `--portal`).
-  Keep the portal private and use synthetic data for shared previews; this does
-  not add application authentication or change the loopback binding default.
-- **Check your AI provider's data policy.** KamoTrace runs locally, but your
-  assistant may send evidence to its provider. Review AI findings before relying on them.
-- **Preserve and back up the case.** Keep original exports, the evidence database
-  and its sidecars private and together. Run one server per annotations file;
-  stop it before [backing up](docs/user-guide.md#storage-and-backups).
-- **Know the limits.** Missing logs do not prove no activity. IP geography is not
-  proof of a person's location. Network inventory is current configuration,
-  not historical incident-time evidence.
+- **Keep access local.** HTTP REST and MCP have no authentication. Never publish
+  a wildcard host port or expose the server directly to your network.
+- **Back up the complete stopped case.** Preserve the manifest, every referenced
+  raw/prepared artifact, annotations, sidecars and original exports. Keep them
+  private. Removing a container is safe for named volumes; deleting the case
+  volume is not. See [storage and backups](docs/user-guide.md#storage-and-backups).
+- **Check conclusions.** Detector hits need investigation. IP geography is
+  lookup context, not proof of a person's location. Configuration is not observed
+  traffic, effective access or historical state. Missing logs do not prove absence.
 
 ## Further reading
 
-- [User guide](docs/user-guide.md): browser controls, detections, enrichment, SSM and MCP tools.
-- [Data preparation](docs/preparation.md): downloads, permissions, S3 trails, imports and inventory.
-- [Components and design choices](docs/architecture.md): ownership, evidence boundaries, query flow and MCP transport.
+- [User guide](docs/user-guide.md): browser controls, queries, SSM, Findings, detections and MCP tools.
+- [Data preparation](docs/preparation.md): collection permissions, coverage audits, S3 trails, import formats and inventory.
+- [Components and design choices](docs/architecture.md): evidence boundaries, ownership and query flow.
 - [Troubleshooting](docs/user-guide.md#troubleshooting-and-limitations) and [known limitations](docs/BUGS.md).
 - [Development checks](docs/user-guide.md#verification) and [contributor guidance](AGENTS.md).
 
@@ -229,8 +202,8 @@ filters, value counts and the timeline.
 KamoTrace uses the [MIT licence](LICENSE). The Docker image additionally includes
 Suzaku (AGPL-3.0), Iwatobi (RPL-1.5) and TraceQuarry with their own licences and
 provenance; the Python package does not bundle these tools. Geolocation data is
-not bundled. If you use DB-IP Lite
-in reports, credit [IP Geolocation by DB-IP](https://db-ip.com) under
+not bundled. If you use DB-IP Lite in reports, credit
+[IP Geolocation by DB-IP](https://db-ip.com) under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 See [component licences](docs/user-guide.md#open-source-components).
 

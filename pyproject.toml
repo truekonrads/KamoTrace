@@ -1,6 +1,6 @@
 [project]
 name = "kamotrace"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local, read-only CloudTrail investigation browser with tags, notes, SSM views, Suzaku detections and an MCP adapter"
 readme = "README.md"
 license = "MIT"
