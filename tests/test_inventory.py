@@ -134,6 +134,35 @@ class ExposureReportTest(unittest.TestCase):
         acl["Entries"][2]["PortRange"] = {"From": 32768, "To": 32768}
         self.assertEqual(self.report(data)["paths"][0]["source"], "8.8.8.128/25")
 
+    def test_classic_load_balancer_frontend_uses_its_listener_ports(self):
+        data = fixture()
+        data["describe_instances"] = []
+        data["classic_load_balancers"] = [{"LoadBalancerName": "classic", "DNSName": "classic.example",
+            "Scheme": "internet-facing", "VPCId": "vpc-test", "Subnets": ["subnet-test"], "SecurityGroups": ["sg-test"],
+            "ListenerDescriptions": [{"Listener": {"Protocol": "SSL", "LoadBalancerPort": 443, "InstancePort": 8443}}]}]
+        report = self.report(data)
+        self.assertEqual(report["status"], "Restricted")
+        self.assertEqual({(p["source"], p["ports"]) for p in report["paths"]}, {("8.8.8.0/24", "443")})
+        data["classic_load_balancers"][0]["ListenerDescriptions"][0]["Listener"]["LoadBalancerPort"] = 80
+        self.assertEqual(self.report(data)["status"], "Blocked")
+        data["classic_load_balancers"][0]["ListenerDescriptions"] = []
+        self.assertEqual(self.report(data)["status"], "Unknown")
+
+    def test_gateway_load_balancer_without_scheme_name_or_port_is_not_public(self):
+        data = lb_fixture()
+        lb = data["load_balancers"][0]
+        del lb["Scheme"], lb["DNSName"]
+        lb["Type"] = "gateway"
+        del data["listeners"][0]["Protocol"], data["listeners"][0]["Port"]
+        data["target_groups"][0].update(Protocol="GENEVE", Port=6081)
+        report = analyze({}, [data])
+        gateway = next(r for r in report["resources"] if r["id"] == "public-lb")
+        self.assertEqual((gateway["status"], gateway["addresses"]), ("Blocked", ["10.0.1.7"]))
+        path = report["forwarding_paths"][0]
+        self.assertEqual((path["listener_protocol"], path["listener_port"], path["public_entry"]), ("GENEVE", 6081, False))
+        target = next(r for r in report["resources"] if r["id"] == "i-test")
+        self.assertEqual((target["status"], target["via_load_balancers"]), ("Blocked", []))
+
     def test_more_specific_route_overrides_default(self):
         data = fixture()
         data["describe_route_tables"][0]["Routes"].append({"DestinationCidrBlock": "8.8.8.0/25", "GatewayId": "igw-test", "State": "blackhole"})
@@ -560,8 +589,9 @@ class InventoryExportTest(unittest.TestCase):
         client.describe_subnets.side_effect = denied
         session = Mock()
         session.client.return_value = client
-        with patch.object(inventory.boto3, "Session", return_value=session), redirect_stdout(io.StringIO()):
-            region = inventory.collect_region("test-region", None, self.root / "partial")
+        with patch.object(inventory.boto3, "Session") as profile_session, redirect_stdout(io.StringIO()):
+            region = inventory.collect_region("test-region", None, self.root / "partial", session=session)
+        profile_session.assert_not_called()
         self.assertEqual(region["describe_vpcs"], [{"VpcId": "vpc-test"}])
         self.assertEqual({e["operation"] for e in region["errors"]}, {"describe_vpcs", "describe_subnets"})
         self.assertTrue((self.root / "partial" / "raw" / "test-region" / "describe_vpcs" / "00001.json").exists())
