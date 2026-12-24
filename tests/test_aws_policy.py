@@ -12,6 +12,8 @@ from botocore.stub import Stubber
 
 from kamotrace.cli import main
 
+DOCS = Path(__file__).parents[1] / "docs"
+
 
 class CombinedPolicyContract(unittest.TestCase):
     def run_cli(self, *args):
@@ -43,6 +45,19 @@ class CombinedPolicyContract(unittest.TestCase):
         self.assertTrue(all(s["Effect"] == "Allow" and "Principal" not in s for s in statements))
         self.assertNotIn("REPLACE_WITH", out)
         self.assertIn("No AWS permissions were changed", err)
+
+    @unittest.skipUnless(DOCS.is_dir(), "documentation is not part of the source distribution")
+    def test_documented_inventory_policies_match_the_emitted_one(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            main(["inventory", "--emit-policy", "-"])
+        emitted = json.loads(out.getvalue())
+        self.assertEqual(json.loads((DOCS / "inventory-policy.json").read_text(encoding="utf-8")), emitted)
+        guide = (DOCS / "preparation.md").read_text(encoding="utf-8")
+        blocks = [block.split("```")[0] for block in guide.split("```json\n")[1:]]
+        combined = json.loads(next(block for block in blocks if "ReadNetworkInventory" in block))
+        statement = next(s for s in combined["Statement"] if s["Sid"] == "ReadNetworkInventory")
+        self.assertEqual(set(statement["Action"]), set(emitted["Statement"][0]["Action"]))
 
     def test_templates_no_kms_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as folder, patch("kamotrace.aws_policy.boto3.Session",
