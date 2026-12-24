@@ -31,7 +31,7 @@ LIMITATIONS = [
     "Load balancers are forwarding hops. Listener/rule actions are traced to instance, IP, Lambda and ALB targets. Configured routes are potential matches, not successful traffic: rule priority shadowing, host/path conditions, authentication, rewrites, WAF and application behavior are not executed.",
     "Direct status is separate from via-load-balancer exposure. A private target can be exposed through a public listener. NLBs without frontend SGs have no frontend SG restriction; backend rules still matter. Unhealthy targets are not treated as isolated because load balancers can fail open.",
     "Backend network validation currently verifies same-VPC IPv4 TCP NLB paths with client IP preservation, no frontend SG, local VPC routes and exported SG/ACL evidence. Other modes remain Unknown rather than assumed reachable. Configured Lambda/IP/ALB targets remain visible even without resolved network or invocation permissions.",
-    "Internet-facing load balancer addresses are AWS-managed; no public IP is required on their inventory record. Classic LB registrations are displayed, but listener forwarding and propagated exposure are not assessed for classic LBs. WAF, CloudFront, API Gateway and Global Accelerator are outside this inventory.",
+    "Internet-facing load balancer addresses are AWS-managed; no public IP is required on their inventory record. Classic LB registrations are displayed, and their frontend listener ports are assessed, but listener forwarding and propagated exposure are not. WAF, CloudFront, API Gateway and Global Accelerator are outside this inventory.",
     "An allowlisted public source is not necessarily controlled by a trusted party. The exported files contain sensitive infrastructure metadata and are not encrypted by this tool.",
 ]
 
@@ -45,8 +45,9 @@ def name_of(item, fallback):
     return next((t["Value"] for t in item.get("Tags", []) if t["Key"] == "Name"), fallback)
 
 
-def collect_region(region, profile, out):
-    session = boto3.Session(profile_name=profile, region_name=region)
+def collect_region(region, profile, out, session=None):
+    """Export one region. Pass a boto3 session for that region to use credentials other than a profile's."""
+    session = session or boto3.Session(profile_name=profile, region_name=region)
     clients = {}
     errors = []
     data = {"region": region}
@@ -513,6 +514,11 @@ def assess_nlb_backend(lb, tg, target, frontend_paths, region):
         "Blocked", ["No shared client-source / target-port / ACL-return path survived the exported backend network rules."])
 
 
+def listener_endpoint(listener):
+    """Protocol and port; gateway load balancer listeners omit both and always use GENEVE on 6081."""
+    return listener.get("Protocol", "GENEVE"), listener.get("Port", 6081)
+
+
 def add_forwarding_paths(report, regions):
     resources = report["resources"]
     report["forwarding_paths"], report["listener_actions"] = [], []
@@ -525,6 +531,7 @@ def add_forwarding_paths(report, regions):
         for lb in region["load_balancers"]:
             lb_resource = by_id[lb["LoadBalancerArn"]]
             for listener in (l for l in region["listeners"] if l["LoadBalancerArn"] == lb["LoadBalancerArn"]):
+                protocol_name, listener_port = listener_endpoint(listener)
                 rules = region.get("listener_rules", {}).get(listener["ListenerArn"], [])
                 if not rules:
                     rules = [{"RuleArn": listener["ListenerArn"] + "/default", "Priority": "default",
@@ -532,8 +539,8 @@ def add_forwarding_paths(report, regions):
                 for rule in rules:
                     actions = rule.get("Actions", [])
                     base = {"region": rn, "load_balancer_id": lb_resource["id"], "load_balancer_name": lb_resource["name"],
-                            "scheme": lb["Scheme"], "listener_id": listener["ListenerArn"], "listener_protocol": listener["Protocol"],
-                            "listener_port": listener["Port"], "rule_id": rule["RuleArn"], "priority": rule["Priority"],
+                            "scheme": lb.get("Scheme", ""), "listener_id": listener["ListenerArn"], "listener_protocol": protocol_name,
+                            "listener_port": listener_port, "rule_id": rule["RuleArn"], "priority": rule["Priority"],
                             "conditions": rule.get("Conditions", []), "actions": actions, "transforms": rule.get("Transforms", [])}
                     forwards = [a for a in actions if a["Type"] == "forward"]
                     if not forwards:
@@ -570,8 +577,8 @@ def add_forwarding_paths(report, regions):
                                             details={"target_type": tg.get("TargetType"), "eni": eni})
                                         resources.append(backend)
                                 port = target.get("Port", tg.get("Port"))
-                                protocol = "UDP" if listener["Protocol"] == "UDP" else "TCP"
-                                front_paths = [p for p in lb_resource["paths"] if p["ports"] == str(listener["Port"]) and p["protocol"] == protocol]
+                                protocol = "UDP" if protocol_name in ("UDP", "GENEVE") else "TCP"
+                                front_paths = [p for p in lb_resource["paths"] if p["ports"] == str(listener_port) and p["protocol"] == protocol]
                                 frontend = ("Allowed" if any(p["world_rule"] for p in front_paths) else "Restricted") if front_paths else (
                                     "Blocked" if lb_resource["direct_status"] in ("Allowed", "Restricted", "Blocked") else lb_resource["direct_status"])
                                 network, evidence = assess_nlb_backend(lb, tg, target, front_paths, region) if tg and target_id and front_paths else (
@@ -729,25 +736,29 @@ def analyze(metadata, regions, iam=None):
             subnets = [z["SubnetId"] for z in lb["AvailabilityZones"]]
             listeners = [l for l in region["listeners"] if l["LoadBalancerArn"] == lb["LoadBalancerArn"]]
             protocols = {"HTTP": "6", "HTTPS": "6", "TCP": "6", "TLS": "6", "UDP": "17"}
-            service_ports = [(protocols[l["Protocol"]], l["Port"]) for l in listeners if l["Protocol"] in protocols]
-            service_ports += [(p, l["Port"]) for l in listeners if l["Protocol"] == "TCP_UDP" for p in ("6", "17")]
-            public = lb["Scheme"] == "internet-facing"
+            endpoints = [listener_endpoint(l) for l in listeners]
+            service_ports = [(protocols[protocol], port) for protocol, port in endpoints if protocol in protocols]
+            service_ports += [(p, port) for protocol, port in endpoints if protocol == "TCP_UDP" for p in ("6", "17")]
+            # Gateway load balancers have no scheme or DNS name: they are reached only through VPC endpoints.
+            public = lb.get("Scheme") == "internet-facing"
             families = [4, 6] if lb.get("IpAddressType", "").startswith("dualstack") else [4]
             if lb.get("IpAddressType") == "dualstack-without-public-ipv4":
                 families = [6]
             aliases = [e["PrivateIpAddress"] for e in region.get("describe_network_interfaces", [])
                        if e.get("Description") == "ELB " + lb["LoadBalancerArn"].split("loadbalancer/")[-1]]
             add(lb["LoadBalancerArn"], lb["LoadBalancerName"], "Load balancer", lb["VpcId"], subnets, lb["State"]["Code"],
-                [lb["DNSName"], *aliases], lb.get("SecurityGroups", []), {"public_families": {s: families for s in subnets} if public else {},
-                "scheme": lb["Scheme"], "type": lb["Type"], "service_ports": service_ports, "listeners": listeners,
+                ([lb["DNSName"]] if lb.get("DNSName") else []) + aliases, lb.get("SecurityGroups", []), {"public_families": {s: families for s in subnets} if public else {},
+                "scheme": lb.get("Scheme", ""), "type": lb["Type"], "service_ports": service_ports, "listeners": listeners,
                 "attributes": region.get("load_balancer_attributes", {}).get(lb["LoadBalancerArn"], []),
                 "tags": region.get("lb_tags", {}).get(lb["LoadBalancerArn"], []),
-                "unsupported": not listeners or any(l["Protocol"] not in (*protocols, "TCP_UDP") for l in listeners)})
+                "unsupported": not listeners or any(protocol not in (*protocols, "TCP_UDP") for protocol, _ in endpoints)})
         for lb in region["classic_load_balancers"]:
+            # Every classic listener protocol (HTTP, HTTPS, TCP, SSL) runs over TCP.
+            ports = [("6", l["Listener"]["LoadBalancerPort"]) for l in lb.get("ListenerDescriptions", [])]
             add(lb["LoadBalancerName"], lb["LoadBalancerName"], "Load balancer", lb.get("VPCId", ""), lb.get("Subnets", []),
                 "active", [lb["DNSName"]], lb.get("SecurityGroups", []),
                 {"public_families": {s: [4] for s in lb.get("Subnets", [])} if lb.get("Scheme") == "internet-facing" else {},
-                 "unsupported": True, "service_ports": [], "listeners": lb.get("ListenerDescriptions", []), "type": "classic"})
+                 "unsupported": not ports, "service_ports": ports, "listeners": lb.get("ListenerDescriptions", []), "type": "classic"})
             for target in lb.get("Instances", []):
                 report["relationships"].append({"source": lb["LoadBalancerName"], "target": target["InstanceId"], "label": "Registered target; path not verified"})
         report["resources"].extend(resources)

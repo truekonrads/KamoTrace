@@ -191,6 +191,8 @@ Markdown uses the existing sanitizer.
 ## Inventory and reference lookups
 
 `inventory.py` preserves raw responses, analyzed reports and collection coverage.
+Python callers can pass `collect_region()` a boto3 `session` for that region, for
+example from an assumed role; without one it opens a session from the profile name.
 `inventory_store.py` indexes the loaded snapshot; browsing never makes live AWS
 calls, DNS lookups or network probes. A permitted network path describes current
 configuration, not observed traffic or incident-time reachability. IAM review

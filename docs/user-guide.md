@@ -94,8 +94,8 @@ policy. Without `--output`, no AWS calls are made; with `--output`, collection
 also runs normally. `-` sends policy JSON to stdout and summaries/warnings to
 stderr. A policy file must not already exist and must be outside the snapshot
 output and any input export, so manifests and source evidence remain intact.
-The exact actions are in the
-[combined collection IAM policy](preparation.md#aws-collection-iam-policy):
+The same policy is in [`inventory-policy.json`](inventory-policy.json) as an example;
+see [how to attach it](preparation.md#current-aws-network-inventory). It allows
 STS identity, EC2 Region/network describes and managed prefix list entry reads,
 RDS describes, ELB/ELBv2 describes (including listeners, rules, targets,
 attributes and tags), `iam:GetInstanceProfile`, `iam:GetAccountAuthorizationDetails`

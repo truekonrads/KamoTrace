@@ -247,9 +247,22 @@ it makes no AWS calls; with `--output` it also performs the normal snapshot.
 Use `--emit-policy -` for standalone policy JSON on stdout (summary/warnings go
 to stderr). A policy file must be new and outside both the snapshot output and
 any input export, preserving their manifests and evidence. The inventory policy
-needs no S3 or KMS actions and does not test effective access. See the
-[combined example identity policy](#aws-collection-iam-policy) for exact actions.
-It preserves API response pages under `raw/`, regional inputs under `regions/`,
+needs no S3 or KMS actions and does not test effective access.
+
+[`inventory-policy.json`](inventory-policy.json) is that same policy, ready to use as
+an example. It holds every permission `kamotrace inventory` needs, and all of them only
+read. From a checkout of this repository, an administrator can create it and attach it
+to the investigation role:
+
+```powershell
+aws iam create-policy --policy-name kamotrace-inventory --policy-document file://docs/inventory-policy.json
+aws iam attach-role-policy --role-name ROLE_NAME --policy-arn arn:aws:iam::ACCOUNT_ID:policy/kamotrace-inventory
+```
+
+To collect logs with the same role as well, use the
+[combined example identity policy](#aws-collection-iam-policy) instead.
+
+The collector preserves API response pages under `raw/`, regional inputs under `regions/`,
 collection identity/timestamps in `collection.json`, IAM lookup timestamps in
 `iam.json`, and SHA-256/size provenance in `manifest.json`. Reports retain the
 standalone export's `report.json` shape and CSV tables; the browser presentation
@@ -273,6 +286,10 @@ This is **current configuration, not historical incident-time evidence**. Collec
 is non-atomic across services/regions. Allowed/Restricted means exported SG, route
 and ACL configuration permits a modeled path, not that a connection succeeds or a
 service listens. Direct exposure is separate from exposure through load balancers.
+Classic load balancer frontends are assessed on their listener ports, but their
+forwarding to registered instances is not. Gateway load balancers are never public:
+they have no scheme or DNS name and are reached only through VPC endpoints. Their
+listeners are shown as GENEVE on port 6081.
 Backend validation is intentionally limited (currently same-VPC IPv4 TCP NLB paths
 with client IP preservation and no frontend SG); other modes and missing evidence
 remain Unknown. Host firewalls, authentication, WAF, CloudFront, API Gateway and
