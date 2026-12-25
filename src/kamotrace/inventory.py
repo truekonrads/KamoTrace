@@ -15,7 +15,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import aws_policy
+from . import addresses, aws_policy, waf
 from .importer import in_staging, lock_path, publish, sha256, staging, write_lock
 
 CONFIG = Config(retries={"mode": "standard", "max_attempts": 4},
@@ -24,14 +24,15 @@ LIMITATIONS = [
     "Current configuration snapshot of one authenticated account, collected non-atomically across enabled regions; not historical incident-time state.",
     "IAM users, roles, groups, attachments, boundaries and customer-managed policy versions are a separately timestamped global snapshot, not effective permissions. AWS-managed policies are enumerated as metadata only. Session/resource policies and organization controls are not evaluated; failed or partial reads are unknown, not absence.",
     "Allowed means a direct or validated load-balancer path is permitted by exported AWS configuration, NOT a successful connection or a listening service. No active probes are performed.",
-    "Restricted means only specified public source ranges have a permitted path. Blocked refers only to modeled direct and forwarding paths, not every proxy, VPN, peering connection or other account.",
+    "Restricted means only selected public source ranges have a permitted path: in total at most as many addresses as an IPv4 /8 or an IPv6 /32. Anything wider is Allowed, however the rules are written. Blocked refers only to modeled direct and forwarding paths, not every proxy, VPN, peering connection or other account.",
     "TCP and UDP paths intersect security-group ingress, longest-prefix subnet routes and ordered network ACL ingress/return rules. Return destination ports assume client ephemeral ports 1024–65535; at least one permitted combination is sufficient.",
     "ICMP, non-TCP/UDP protocols, middlebox routes, prefix-list expansion failures and missing evidence are marked Unknown where relevant. Host firewalls, listening processes, authentication and DNS behavior are not tested.",
     "RDS PubliclyAccessible is evaluated against every DB subnet, not an asserted current ENI placement. Any permitted candidate subnet is reported; failover placement may differ. RDS analysis uses its endpoint TCP port only.",
-    "Load balancers are forwarding hops. Listener/rule actions are traced to instance, IP, Lambda and ALB targets. Configured routes are potential matches, not successful traffic: rule priority shadowing, host/path conditions, authentication, rewrites, WAF and application behavior are not executed.",
+    "Load balancers are forwarding hops. Listener/rule actions are traced to instance, IP, Lambda and ALB targets. Configured routes are potential matches, not successful traffic: rule priority shadowing, host/path conditions, authentication, rewrites and application behavior are not executed. Source-IP conditions limit who can use a rule.",
     "Direct status is separate from via-load-balancer exposure. A private target can be exposed through a public listener. NLBs without frontend SGs have no frontend SG restriction; backend rules still matter. Unhealthy targets are not treated as isolated because load balancers can fail open.",
     "Backend network validation currently verifies same-VPC IPv4 TCP NLB paths with client IP preservation, no frontend SG, local VPC routes and exported SG/ACL evidence. Other modes remain Unknown rather than assumed reachable. Configured Lambda/IP/ALB targets remain visible even without resolved network or invocation permissions.",
-    "Internet-facing load balancer addresses are AWS-managed; no public IP is required on their inventory record. Classic LB registrations are displayed, and their frontend listener ports are assessed, but listener forwarding and propagated exposure are not. WAF, CloudFront, API Gateway and Global Accelerator are outside this inventory.",
+    "Internet-facing load balancer addresses are AWS-managed; no public IP is required on their inventory record. Classic LB registrations are displayed, and their frontend listener ports are assessed, but listener forwarding and propagated exposure are not. CloudFront, API Gateway and Global Accelerator are outside this inventory.",
+    "AWS WAF web ACLs of application load balancers are read for the source addresses they let through. Conditions on anything else, such as country, headers, paths, labels, request rate or a forwarded address, never count as a restriction. Exports made before web ACLs were collected do not say whether there was one. A load balancer can be set to let requests through while AWS WAF is unavailable.",
     "An allowlisted public source is not necessarily controlled by a trusted party. The exported files contain sensitive infrastructure metadata and are not encrypted by this tool.",
 ]
 
@@ -61,7 +62,8 @@ def collect_region(region, profile, out, session=None):
                      if client.can_paginate(operation) else [getattr(client, operation)(**params)])
             for number, page in enumerate(pages, 1):
                 write_json(out / "raw" / region / label / f"{number:05}.json", page)
-                rows.extend(page.get(key, []))
+                found = page.get(key) or []
+                rows.extend(found if isinstance(found, list) else [found])
         except Exception as exc:
             errors.append({"region": region, "operation": label, "error": str(exc)})
         return rows
@@ -80,6 +82,8 @@ def collect_region(region, profile, out, session=None):
     data["listeners"] = []
     data["listener_rules"] = {}
     data["load_balancer_attributes"] = {}
+    data["web_acls"] = {}
+    web_acl_parts = {}
     data["target_group_attributes"] = {}
     data["lb_tags"] = {}
     data["target_groups"] = call("elbv2", "describe_target_groups", "TargetGroups", label="elbv2_target_groups")
@@ -91,6 +95,8 @@ def collect_region(region, profile, out, session=None):
         data["load_balancer_attributes"][arn] = call("elbv2", "describe_load_balancer_attributes", "Attributes",
                                                     label="lb_attributes_" + label, LoadBalancerArn=arn)
         data["lb_tags"][arn] = call("elbv2", "describe_tags", "TagDescriptions", label="lb_tags_" + label, ResourceArns=[arn])
+        if lb["Type"] == "application":
+            data["web_acls"][arn] = web_acl_of(arn, "web_acl_" + label, call, errors, web_acl_parts)
         for listener in listeners:
             if lb["Type"] == "application":
                 data["listener_rules"][listener["ListenerArn"]] = call(
@@ -115,6 +121,22 @@ def collect_region(region, profile, out, session=None):
     print(f"{region}: {sum(len(r['Instances']) for r in data['describe_instances'])} EC2, "
           f"{len(data['describe_db_instances'])} RDS, {len(data['load_balancers'])} LB; {len(errors)} errors", flush=True)
     return data
+
+
+def web_acl_of(arn, label, call, errors, cache):
+    """The web ACL in front of a resource with what it uses, {} if there is none, None if not readable."""
+    def failed(operation_label):
+        return any(e["operation"] == operation_label for e in errors)
+
+    def fetch(operation, key, **params):
+        part = operation + "_" + str(params.get("Id") or params["ARN"].rsplit("/", 1)[-1])
+        rows = call("wafv2", operation, key, label=part, **params)
+        return rows[0] if rows and not failed(part) else None
+
+    rows = call("wafv2", "get_web_acl_for_resource", "WebACL", label=label, ResourceArn=arn)
+    if failed(label):
+        return None
+    return waf.collect(rows[0], fetch, cache) if rows else {}
 
 
 def collect_iam(session, regions, out):
@@ -398,8 +420,8 @@ def assess(resource, region):
                                                       "return_ports": list(box[2]),
                                                       "detail": f"Source rule {cidr}" + (f" ({prefix})" if prefix else "") + f"; ACL permits a return destination port in {box[2][0]}–{box[2][1]}"})
     if paths:
-        status = "Allowed" if any(p["world_rule"] for p in paths) else "Restricted"
-        summary = "Direct internet path permitted by configuration" + (" from specified public ranges only." if status == "Restricted" else " by a world-source SG rule (see effective sources).")
+        status = openness(paths)
+        summary = "Direct internet path permitted by configuration" + (" from specified public ranges only." if status == "Restricted" else " from more public addresses than a selection of ranges (see effective sources).")
         if any(p["security_group"] == "NLB: no frontend security group" for p in paths):
             summary = "NLB frontend path permitted without a frontend SG restriction; inspect effective route/ACL sources and separate backend validation."
         if unknown:
@@ -408,6 +430,61 @@ def assess(resource, region):
     if unknown:
         return "Unknown", "Insufficient evidence or unsupported routing/protocol; do not treat as isolated.", []
     return "Blocked", "No direct TCP/UDP path permitted by the exported address, route, SG and ACL configuration.", []
+
+
+def openness(paths):
+    """Restricted if only selected addresses are let in: at most as many as an IPv4 /8 or IPv6 /32 in total."""
+    sources = addresses.of(cidr for path in paths for cidr in path["source"].split(", "))
+    return "Allowed" if addresses.is_broad(sources) else "Restricted"
+
+
+def narrow(paths, admitted):
+    """The part of each path that is open to these addresses."""
+    narrowed = []
+    for path in paths:
+        family = int(path["family"][-1])
+        both = addresses.intersection(addresses.of(path["source"].split(", ")), admitted)[family]
+        if both:
+            narrowed.append({**path, "source": ", ".join(range_text(bounds, family) for bounds in both)})
+    return narrowed
+
+
+def apply_web_acl(resource, web_acl):
+    """Limit an application load balancer's assessment to what its AWS WAF web ACL lets through."""
+    if web_acl == {} or not resource["paths"]:
+        return
+    if web_acl is None:
+        if resource["status"] == "Allowed":
+            resource["status"] = "Unknown"
+        resource["summary"] += " Its AWS WAF web ACL could not be read."
+        return
+    name, result = web_acl["web_acl"]["Name"], waf.evaluate(web_acl)
+    resource["details"]["web_acl"] = {"name": name, "arn": web_acl["web_acl"].get("ARN", ""),
+                                      "complete": result["complete"], "blocks": result["blocks"]}
+    if not addresses.is_broad(result["admitted"]):
+        resource["paths"] = [{**path, "detail": path["detail"] + f"; web ACL {name}"}
+                             for path in narrow(resource["paths"], result["admitted"])]
+        if not resource["paths"]:
+            resource["status"], resource["summary"] = "Blocked", f"AWS WAF web ACL {name} lets no permitted internet source through."
+            return
+        resource["status"] = openness(resource["paths"])
+        resource["summary"] = f"Internet path permitted by configuration, only from the ranges that AWS WAF web ACL {name} lets through."
+    elif not result["complete"]:
+        if resource["status"] == "Allowed":
+            resource["status"] = "Unknown"
+        resource["summary"] += f" Parts of AWS WAF web ACL {name} could not be read."
+    elif result["blocks"]:
+        resource["summary"] += f" AWS WAF web ACL {name} blocks some requests, but does not limit callers to selected ranges."
+
+
+def frontend_paths(lb_resource, listener_protocol, listener_port, conditions=()):
+    """The ways in to one listener, for the callers that a rule with these conditions accepts."""
+    protocol = "UDP" if listener_protocol in ("UDP", "GENEVE") else "TCP"
+    paths = [p for p in lb_resource["paths"] if p["ports"] == str(listener_port) and p["protocol"] == protocol]
+    for condition in conditions:
+        if condition.get("Field") == "source-ip":
+            paths = narrow(paths, addresses.of(condition.get("SourceIpConfig", {}).get("Values") or condition.get("Values", [])))
+    return paths
 
 
 def assess_nlb_backend(lb, tg, target, frontend_paths, region):
@@ -456,7 +533,7 @@ def assess_nlb_backend(lb, tg, target, frontend_paths, region):
         best = max(matches, key=lambda r: ipaddress.ip_network(r["DestinationCidrBlock"]).prefixlen, default={})
         return best.get("GatewayId") == "local" and best.get("State", "active") == "active"
 
-    port, permitted, uncertain, world_rule = target.get("Port", tg.get("Port")), [], False, False
+    port, permitted, uncertain, common_sources = target.get("Port", tg.get("Port")), [], False, []
     lb_attributes = {a["Key"]: a["Value"] for a in region.get("load_balancer_attributes", {}).get(lb["LoadBalancerArn"], [])}
     cross_zone = attributes.get("load_balancing.cross_zone.enabled", "use_load_balancer_configuration")
     if cross_zone == "use_load_balancer_configuration":
@@ -506,10 +583,10 @@ def assess_nlb_backend(lb, tg, target, frontend_paths, region):
                             backend = apply_acl(backend, lb_acl["Entries"], "6", 4, True, 1)
                             backend = apply_acl(backend, lb_acl["Entries"], "6", 4, False, 2)
                             if backend:
-                                world_rule |= cidr == "0.0.0.0/0" and front["world_rule"]
+                                common_sources.append({"source": range_text(box[0], 4)})
                                 permitted.append(f"{range_text(box[0], 4)} → {ip}:{port}; {gid}; target {target_acl['NetworkAclId']}; NLB {lb_acl['NetworkAclId']}; local routes; preserved client IP")
     if permitted:
-        return "Allowed" if world_rule else "Restricted", sorted(set(permitted))
+        return openness(common_sources), sorted(set(permitted))
     return ("Unknown", ["Missing evidence or nonlocal routing prevents full backend validation."]) if uncertain else (
         "Blocked", ["No shared client-source / target-port / ACL-return path survived the exported backend network rules."])
 
@@ -577,9 +654,10 @@ def add_forwarding_paths(report, regions):
                                             details={"target_type": tg.get("TargetType"), "eni": eni})
                                         resources.append(backend)
                                 port = target.get("Port", tg.get("Port"))
-                                protocol = "UDP" if protocol_name in ("UDP", "GENEVE") else "TCP"
-                                front_paths = [p for p in lb_resource["paths"] if p["ports"] == str(listener_port) and p["protocol"] == protocol]
-                                frontend = ("Allowed" if any(p["world_rule"] for p in front_paths) else "Restricted") if front_paths else (
+                                front_paths = frontend_paths(lb_resource, protocol_name, listener_port, base["conditions"])
+                                # A web ACL that could not be read leaves the paths, but not the certainty.
+                                frontend = ("Unknown" if lb_resource["direct_status"] == "Unknown" and openness(front_paths) == "Allowed"
+                                            else openness(front_paths)) if front_paths else (
                                     "Blocked" if lb_resource["direct_status"] in ("Allowed", "Restricted", "Blocked") else lb_resource["direct_status"])
                                 network, evidence = assess_nlb_backend(lb, tg, target, front_paths, region) if tg and target_id and front_paths else (
                                     "Unknown", ["No directly permitted frontend path, target evidence missing, or upstream LB routing must be evaluated."])
@@ -746,12 +824,14 @@ def analyze(metadata, regions, iam=None):
                 families = [6]
             aliases = [e["PrivateIpAddress"] for e in region.get("describe_network_interfaces", [])
                        if e.get("Description") == "ELB " + lb["LoadBalancerArn"].split("loadbalancer/")[-1]]
-            add(lb["LoadBalancerArn"], lb["LoadBalancerName"], "Load balancer", lb["VpcId"], subnets, lb["State"]["Code"],
+            balancer = add(lb["LoadBalancerArn"], lb["LoadBalancerName"], "Load balancer", lb["VpcId"], subnets, lb["State"]["Code"],
                 ([lb["DNSName"]] if lb.get("DNSName") else []) + aliases, lb.get("SecurityGroups", []), {"public_families": {s: families for s in subnets} if public else {},
                 "scheme": lb.get("Scheme", ""), "type": lb["Type"], "service_ports": service_ports, "listeners": listeners,
                 "attributes": region.get("load_balancer_attributes", {}).get(lb["LoadBalancerArn"], []),
                 "tags": region.get("lb_tags", {}).get(lb["LoadBalancerArn"], []),
                 "unsupported": not listeners or any(protocol not in (*protocols, "TCP_UDP") for protocol, _ in endpoints)})
+            # Older exports do not have web ACLs, which is not evidence that there are none.
+            apply_web_acl(balancer, region.get("web_acls", {}).get(lb["LoadBalancerArn"], {}))
         for lb in region["classic_load_balancers"]:
             # Every classic listener protocol (HTTP, HTTPS, TCP, SSL) runs over TCP.
             ports = [("6", l["Listener"]["LoadBalancerPort"]) for l in lb.get("ListenerDescriptions", [])]

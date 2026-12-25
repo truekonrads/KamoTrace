@@ -40,6 +40,7 @@ Python modules live in `src/kamotrace/`; frontend files are in its `static/` dir
 | `get_suzaku.py`, `get_iwatobi.py`, `get_dbip.py` | Fetch and verify optional external tools/data; Iwatobi builds a pinned forensic-export fork and checks synthetic exact references before installation. |
 | `get_tracequarry.py` | Set up the exact external fork revision, isolated Python environment and locked native journal helper; verify capabilities before publishing a tools-folder installation. |
 | `inventory.py`, `inventory_store.py` | Collect/analyze configuration snapshots, then index them for offline inventory and reference lookups. |
+| `waf.py`, `addresses.py` | Work out which source addresses an AWS WAF web ACL can let through. Usable without the rest of the inventory. |
 | `computers.py` | Summarize bounded historical computer facts from declared prepared acquisitions, selected by stable unit key. |
 | `server.py`, `pipeline.py` | Own investigation state and REST validation/query execution; parse and compile the versioned filter language. |
 | `event_index.py` | Explicitly prepare and validate per-unit scalar core outputs; verify and attach declared coverage without building at startup. |

@@ -301,9 +301,166 @@ class ExposureReportTest(unittest.TestCase):
              "PortRange": {"From": 32768, "To": 32768}, "RuleAction": "allow"}]
         self.assertEqual(self.report(data)["status"], "Blocked")
         target_acl["Entries"][1]["CidrBlock"] = "8.8.8.0/25"
-        self.assertEqual(self.report(data)["status"], "Allowed")
+        self.assertEqual(self.report(data)["status"], "Restricted")  # Only the target's ACL narrows it.
         target_acl["Entries"][1]["PortRange"] = {"From": 443, "To": 443}
         self.assertEqual(self.report(data)["status"], "Blocked")
+
+
+    def test_restricted_means_selected_addresses_however_the_rules_are_written(self):
+        for cidrs, expected in [(["0.0.0.0/1", "128.0.0.0/1"], "Allowed"), (["8.0.0.0/8"], "Restricted"),
+                                (["8.0.0.0/8", "9.0.0.0/8"], "Allowed"), (["8.8.8.0/24", "8.8.8.0/25"], "Restricted")]:
+            with self.subTest(cidrs=cidrs):
+                data = fixture()
+                data["describe_security_groups"][0]["IpPermissions"][0]["IpRanges"] = [{"CidrIp": c} for c in cidrs]
+                self.assertEqual(self.report(data)["status"], expected)
+        data = fixture()
+        data["describe_security_groups"][0]["IpPermissions"][0]["IpRanges"] = [{"CidrIp": "0.0.0.0/0"}]
+        data["describe_network_acls"][0]["Entries"][0]["CidrBlock"] = "8.8.8.0/24"
+        self.assertEqual(self.report(data)["status"], "Restricted")
+
+
+def alb_fixture():
+    data = lb_fixture()
+    data["load_balancers"][0].update(Type="application", SecurityGroups=["sg-front"])
+    data["describe_security_groups"].append({"GroupId": "sg-front", "GroupName": "front", "VpcId": "vpc-test",
+        "IpPermissions": [{"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]})
+    data["listeners"][0]["Protocol"] = "HTTPS"
+    return data
+
+
+OFFICE = "arn:aws:wafv2:test-region:123456789012:regional/ipset/office/1"
+SHARED = "arn:aws:wafv2:test-region:123456789012:regional/rulegroup/shared/2"
+IN_OFFICE = {"IPSetReferenceStatement": {"ARN": OFFICE}}
+IN_COUNTRY = {"GeoMatchStatement": {"CountryCodes": ["SG"]}}
+
+
+def rule(action, statement, priority=1, **values):
+    return {"Name": f"rule-{priority}", "Priority": priority, "Statement": statement, "Action": {action: {}}, **values}
+
+
+def web_acl(default, *rules, ip_set=("8.8.8.0/24",), group=(), **values):
+    return {"web_acl": {"Name": "guard", "ARN": "acl", "DefaultAction": {default: {}}, "Rules": list(rules), **values},
+            "ip_sets": {OFFICE: None if ip_set is None else {"Addresses": list(ip_set)}},
+            "rule_groups": {SHARED: None if group is None else {"Rules": list(group)}}}
+
+
+class WebAclTest(unittest.TestCase):
+    def balancer(self, acl):
+        data = alb_fixture()
+        data["web_acls"] = {"public-lb": acl}
+        return next(r for r in analyze({}, [data])["resources"] if r["id"] == "public-lb")
+
+    def test_only_a_certain_limit_on_the_caller_address_restricts(self):
+        shared = {"Name": "shared", "Priority": 1, "Statement": {"RuleGroupReferenceStatement": {"ARN": SHARED}}}
+        aws = {"Name": "aws", "Priority": 0, "OverrideAction": {"None": {}},
+               "Statement": {"ManagedRuleGroupStatement": {"VendorName": "AWS", "Name": "AWSManagedRulesCommonRuleSet"}}}
+        seller = {**aws, "Statement": {"ManagedRuleGroupStatement": {"VendorName": "Example", "Name": "rules"}}}
+        outside = {"NotStatement": {"Statement": IN_OFFICE}}
+        header = {"IPSetReferenceStatement": {"ARN": OFFICE, "IPSetForwardedIPConfig": {
+            "HeaderName": "X-Forwarded-For", "FallbackBehavior": "NO_MATCH", "Position": "FIRST"}}}
+        only_office = {**shared, "OverrideAction": {"None": {}}}
+        for name, acl, expected in [
+            ("allow list", web_acl("Block", rule("Allow", IN_OFFICE)), "Restricted"),
+            ("block everyone else", web_acl("Allow", rule("Block", outside)), "Restricted"),
+            ("behind AWS rules", web_acl("Block", aws, rule("Allow", IN_OFFICE)), "Restricted"),
+            ("allowed from a country in the office", web_acl("Block", rule("Allow", {"AndStatement": {
+                "Statements": [IN_COUNTRY, IN_OFFICE]}})), "Restricted"),
+            ("rule group", web_acl("Allow", only_office, group=[rule("Block", outside)]), "Restricted"),
+            ("Firewall Manager", web_acl("Allow", PreProcessFirewallManagerRuleGroups=[{"Name": "fm", "Priority": 1,
+                "OverrideAction": {"None": {}}, "FirewallManagerStatement": shared["Statement"]}],
+                group=[rule("Block", outside)]), "Restricted"),
+            ("nobody", web_acl("Block"), "Blocked"),
+            ("allow list for half the internet", web_acl("Block", rule("Allow", IN_OFFICE), ip_set=["0.0.0.0/1"]), "Allowed"),
+            ("block list", web_acl("Allow", rule("Block", IN_OFFICE)), "Allowed"),
+            ("only counted", web_acl("Allow", rule("Count", outside)), "Allowed"),
+            ("challenge", web_acl("Allow", rule("Challenge", outside)), "Allowed"),
+            ("group only counted", web_acl("Allow", {**shared, "OverrideAction": {"Count": {}}},
+                                           group=[rule("Block", outside)]), "Allowed"),
+            ("rule in the group only counted", web_acl("Allow", {**only_office, "Statement": {
+                "RuleGroupReferenceStatement": {"ARN": SHARED, "RuleActionOverrides": [
+                    {"Name": "rule-1", "ActionToUse": {"Count": {}}}]}}}, group=[rule("Block", outside)]), "Allowed"),
+            ("country", web_acl("Block", rule("Allow", IN_COUNTRY)), "Allowed"),
+            ("office or country", web_acl("Block", rule("Allow", {"OrStatement": {
+                "Statements": [IN_OFFICE, IN_COUNTRY]}})), "Allowed"),
+            ("block everyone else on one path", web_acl("Allow", rule("Block", {"AndStatement": {"Statements": [
+                outside, {"ByteMatchStatement": {"SearchString": "/admin"}}]}})), "Allowed"),
+            ("address in a header", web_acl("Block", rule("Allow", header)), "Allowed"),
+            ("allowed before it is blocked", web_acl("Allow", rule("Allow", IN_COUNTRY, 1), rule("Block", outside, 2)), "Allowed"),
+            ("priority, not order in the list", web_acl("Allow", rule("Allow", IN_COUNTRY, 2), rule("Block", outside, 1)), "Restricted"),
+            ("rules of another seller", web_acl("Block", seller, rule("Allow", IN_OFFICE)), "Allowed"),
+            ("unread IP set", web_acl("Block", rule("Allow", IN_OFFICE), ip_set=None), "Unknown"),
+            ("unread rule group", web_acl("Block", only_office, group=None), "Unknown"),
+            ("unread web ACL", None, "Unknown"),
+            ("no web ACL", {}, "Allowed"),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(self.balancer(acl)["status"], expected)
+
+    def test_paths_are_what_both_the_security_group_and_the_web_acl_let_in(self):
+        data = alb_fixture()
+        data["web_acls"] = {"public-lb": web_acl("Block", rule("Allow", IN_OFFICE), ip_set=["8.8.8.0/24", "9.9.9.9/32"])}
+        data["describe_security_groups"][-1]["IpPermissions"][0]["IpRanges"] = [{"CidrIp": "8.8.8.128/25"}, {"CidrIp": "1.1.1.0/24"}]
+        report = analyze({}, [data])
+        balancer = next(r for r in report["resources"] if r["id"] == "public-lb")
+        self.assertEqual([p["source"] for p in balancer["paths"]], ["8.8.8.128/25"])
+        self.assertEqual(balancer["details"]["web_acl"]["name"], "guard")
+        self.assertEqual(report["forwarding_paths"][0]["frontend_status"], "Restricted")
+
+    def test_source_ip_condition_limits_only_its_own_rule(self):
+        data = alb_fixture()
+        forward = [{"Type": "forward", "TargetGroupArn": "tg-test"}]
+        data["listener_rules"] = {"listener-public": [
+            {"RuleArn": "admin", "Priority": "1", "Actions": forward, "Conditions": [
+                {"Field": "path-pattern", "Values": ["/admin/*"]},
+                {"Field": "source-ip", "SourceIpConfig": {"Values": ["8.8.8.0/24"]}}]},
+            {"RuleArn": "rest", "Priority": "default", "Actions": forward, "Conditions": []}]}
+        report = analyze({}, [data])
+        self.assertEqual({r["rule_id"]: r["frontend_status"] for r in report["forwarding_paths"]},
+                         {"admin": "Restricted", "rest": "Allowed"})
+
+    def test_collector_reads_the_web_acl_with_the_parts_it_uses(self):
+        from botocore.exceptions import ClientError
+        denied = ClientError({"Error": {"Code": "AccessDenied", "Message": "synthetic denial"}}, "GetIPSet")
+        acl = web_acl("Block", {"Name": "shared", "Priority": 1, "OverrideAction": {"None": {}},
+                                "Statement": {"RuleGroupReferenceStatement": {"ARN": SHARED}}})["web_acl"]
+        for failing, expected in [((), {"status": "Restricted", "errors": set()}),
+                                  (("get_ip_set",), {"status": "Unknown", "errors": {"get_ip_set_1"}}),
+                                  (("get_web_acl_for_resource",), {"status": "Unknown", "errors": {"web_acl_public"}})]:
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as folder:
+                source = alb_fixture()
+                client = Mock()
+                client.can_paginate.return_value = False
+                for operation, key in [("describe_vpcs", "Vpcs"), ("describe_subnets", "Subnets"), ("describe_instances", "Reservations"),
+                        ("describe_network_interfaces", "NetworkInterfaces"), ("describe_security_groups", "SecurityGroups"),
+                        ("describe_route_tables", "RouteTables"), ("describe_internet_gateways", "InternetGateways"),
+                        ("describe_network_acls", "NetworkAcls"), ("describe_db_instances", "DBInstances"),
+                        ("describe_db_clusters", "DBClusters")]:
+                    getattr(client, operation).return_value = {key: source[operation]}
+                client.describe_load_balancers.return_value = {"LoadBalancers": source["load_balancers"]}
+                client.describe_target_groups.return_value = {"TargetGroups": source["target_groups"]}
+                client.describe_target_health.return_value = {"TargetHealthDescriptions": source["target_health"]["tg-test"]}
+                client.describe_target_group_attributes.return_value = {"Attributes": []}
+                client.describe_load_balancer_attributes.return_value = {"Attributes": []}
+                client.describe_tags.return_value = {"TagDescriptions": []}
+                client.describe_listeners.return_value = {"Listeners": source["listeners"]}
+                client.describe_rules.return_value = {"Rules": []}
+                client.get_web_acl_for_resource.return_value = {"WebACL": acl}
+                client.get_rule_group.return_value = {"RuleGroup": {"Rules": [rule("Allow", IN_OFFICE)]}}
+                client.get_ip_set.return_value = {"IPSet": {"Addresses": ["8.8.8.0/24"]}}
+                for operation in failing:
+                    getattr(client, operation).side_effect = denied
+                session = Mock()
+                session.client.return_value = client
+                with redirect_stdout(io.StringIO()):
+                    region = inventory.collect_region("test-region", None, Path(folder), session=session)
+                client.get_web_acl_for_resource.assert_called_once_with(ResourceArn="public-lb")
+                if "get_web_acl_for_resource" not in failing:
+                    client.get_ip_set.assert_called_once_with(Name="office", Id="1", Scope="REGIONAL")
+                    client.get_rule_group.assert_called_once_with(ARN=SHARED)
+                self.assertEqual({e["operation"] for e in region["errors"]}, expected["errors"])
+                region = json.loads((Path(folder) / "regions" / "test-region.json").read_text(encoding="utf-8"))
+                balancer = next(r for r in analyze({}, [region])["resources"] if r["id"] == "public-lb")
+                self.assertEqual(balancer["status"], expected["status"])
 
 
 class InventoryExportTest(unittest.TestCase):
@@ -358,6 +515,7 @@ class InventoryExportTest(unittest.TestCase):
             "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DescribeLoadBalancerAttributes",
             "elasticloadbalancing:DescribeTags", "elasticloadbalancing:DescribeTargetGroups",
             "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeTargetGroupAttributes",
+            "elasticloadbalancing:GetLoadBalancerWebACL", "wafv2:GetWebACLForResource", "wafv2:GetWebACL", "wafv2:GetIPSet", "wafv2:GetRuleGroup",
             "iam:GetInstanceProfile", "iam:GetAccountAuthorizationDetails", "iam:ListPolicies",
             "iam:ListUsers", "iam:ListAccessKeys", "iam:GetAccessKeyLastUsed",
             "iam:ListMFADevices", "iam:GetLoginProfile"})

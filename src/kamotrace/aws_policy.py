@@ -34,6 +34,8 @@ INVENTORY_ACTIONS = [
     "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DescribeLoadBalancerAttributes",
     "elasticloadbalancing:DescribeTags", "elasticloadbalancing:DescribeTargetGroups",
     "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeTargetGroupAttributes",
+    "elasticloadbalancing:GetLoadBalancerWebACL",
+    "wafv2:GetWebACLForResource", "wafv2:GetWebACL", "wafv2:GetIPSet", "wafv2:GetRuleGroup",
     "iam:GetInstanceProfile", "iam:GetAccountAuthorizationDetails", "iam:ListPolicies",
     "iam:ListUsers", "iam:ListAccessKeys", "iam:GetAccessKeyLastUsed",
     "iam:ListMFADevices", "iam:GetLoginProfile",
