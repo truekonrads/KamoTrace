@@ -285,14 +285,28 @@ current posture, not whether MFA was used for a historical CloudTrail event.
 This is **current configuration, not historical incident-time evidence**. Collection
 is non-atomic across services/regions. Allowed/Restricted means exported SG, route
 and ACL configuration permits a modeled path, not that a connection succeeds or a
-service listens. Direct exposure is separate from exposure through load balancers.
+service listens. Restricted means that only selected public ranges are let in: in
+total at most as many addresses as an IPv4 /8 or an IPv6 /32. Anything wider is
+Allowed, however the rules are written, so two rules for half the internet each are
+Allowed and a world rule that a network ACL narrows to one office is Restricted. Direct exposure is separate from exposure through load balancers.
 Classic load balancer frontends are assessed on their listener ports, but their
 forwarding to registered instances is not. Gateway load balancers are never public:
 they have no scheme or DNS name and are reached only through VPC endpoints. Their
 listeners are shown as GENEVE on port 6081.
 Backend validation is intentionally limited (currently same-VPC IPv4 TCP NLB paths
 with client IP preservation and no frontend SG); other modes and missing evidence
-remain Unknown. Host firewalls, authentication, WAF, CloudFront, API Gateway and
+remain Unknown.
+
+AWS WAF web ACLs of application load balancers are collected with their IP sets and
+rule groups. A web ACL that lets only selected ranges through limits the load
+balancer's paths to those ranges. Only the caller's own address counts: conditions on
+a country, header, path, label, request rate or forwarded address may or may not hold,
+so they never make a load balancer Restricted. The source-IP condition of a listener
+rule limits the routes of that rule in the same way. A web ACL that could not be read
+makes an otherwise Allowed load balancer Unknown. Exports made before web ACLs were
+collected do not say whether there was one.
+
+Host firewalls, authentication, CloudFront, API Gateway and
 Global Accelerator are not assessed. Full modeling limitations and API errors are
 included in the report. Completion records mean collection finished, **not** that
 every API call was authorized or successful. Exports contain sensitive infrastructure
@@ -586,6 +600,11 @@ key owner's account and Region, not aliases or bare key IDs.
         "elasticloadbalancing:DescribeTargetGroups",
         "elasticloadbalancing:DescribeTargetHealth",
         "elasticloadbalancing:DescribeTargetGroupAttributes",
+        "elasticloadbalancing:GetLoadBalancerWebACL",
+        "wafv2:GetWebACLForResource",
+        "wafv2:GetWebACL",
+        "wafv2:GetIPSet",
+        "wafv2:GetRuleGroup",
         "iam:GetInstanceProfile",
         "iam:GetAccountAuthorizationDetails",
         "iam:ListPolicies",
