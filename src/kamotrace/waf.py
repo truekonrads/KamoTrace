@@ -8,8 +8,6 @@ from functools import partial
 
 from . import addresses
 
-# These let a request continue, or can do so: a CAPTCHA or challenge passes with a valid token.
-CONTINUES = ("Count", "Captcha", "Challenge")
 
 
 def collect(web_acl, fetch, cache=None):
@@ -109,7 +107,9 @@ def evaluate(collected):
         return addresses.NOBODY, maybe
 
     def act(action, match):
-        if action in CONTINUES:
+        if action not in ("Allow", "Block"):
+            # A CAPTCHA or challenge lets a request continue with a valid token. An action that is
+            # new to this code may do so too.
             state["blocks"] |= action != "Count"
             return
         always, maybe = match()
